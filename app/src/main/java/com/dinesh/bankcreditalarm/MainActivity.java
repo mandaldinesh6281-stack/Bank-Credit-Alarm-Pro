@@ -24,6 +24,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -47,6 +49,7 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
@@ -58,10 +61,12 @@ import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity {
 
-    private Switch masterSwitch, switch247, switchSchedule;
+    public static final String KEY_FLASH_BLINK_ON = "flash_blink_enabled";
+
+    private Switch masterSwitch, flashBlinkSwitch, switch247, switchSchedule;
     private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText, logSummaryTv;
     private LinearLayout errorBoxContainer, controlsWrapper;
-    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnSelectRingtone, btnPreviewRingtone;
+    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnChangeRingtone, btnSaveRingtone, btnPreviewRingtone;
     private Button btnDur5, btnDur10, btnDur15, btnDurUnlimited;
     private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnOpenLogsPopup;
     private EditText etMinAmount, etMaxAmount, etSampleSms;
@@ -72,16 +77,24 @@ public class MainActivity extends AppCompatActivity {
     private boolean areInputsLocked = true;
     private MediaPlayer previewPlayer;
 
-    private final ActivityResultLauncher<Intent> ringtoneLauncher = registerForActivityResult(
+    private File stagedAudioFile = null;
+    private String stagedAudioTitle = null;
+
+    private final ActivityResultLauncher<Intent> universalAudioLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                    Uri uri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
-                    if (uri == null && result.getData().getData() != null) {
-                        uri = result.getData().getData();
+                    Uri uri = result.getData().getData();
+                    if (uri == null) {
+                        uri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
                     }
                     if (uri != null) {
-                        saveCustomRingtonePermanently(uri);
+                        try {
+                            getContentResolver().takePersistableUriPermission(
+                                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Exception ignored) {
+                        }
+                        stageSelectedAudioForPreview(uri);
                     }
                 }
             }
@@ -137,50 +150,237 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void saveCustomRingtonePermanently(Uri uri) {
+    private void showAudioSourceChooserDialog() {
+        String[] options = {
+                "1. File Manager / Downloads (MP3, WAV, M4A, All Audio)",
+                "2. Music Player / Audio Apps",
+                "3. System Ringtone / Sound Picker"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("Choose Audio Source")
+                .setItems(options, (dialog, which) -> {
+                    stopPreviewAudio();
+                    if (which == 0) {
+                        Intent docIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        docIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                        docIntent.setType("audio/*");
+                        docIntent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                                "audio/*", "application/ogg", "application/x-flac"
+                        });
+                        docIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        universalAudioLauncher.launch(Intent.createChooser(docIntent, "Select Audio via File Manager"));
+                    } else if (which == 1) {
+                        Intent getIntent = new Intent(Intent.ACTION_GET_CONTENT);
+                        getIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                        getIntent.setType("audio/*");
+                        getIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        universalAudioLauncher.launch(Intent.createChooser(getIntent, "Select Audio via Music / Audio App"));
+                    } else {
+                        Intent ringIntent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+                        ringIntent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL);
+                        ringIntent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select Ringtone or Sound");
+                        ringIntent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+                        ringIntent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, getEffectiveAlarmUri());
+                        universalAudioLauncher.launch(ringIntent);
+                    }
+                })
+                .setNegativeButton("Cancel", (d, w) -> d.dismiss())
+                .show();
+    }
+
+    private void stageSelectedAudioForPreview(Uri uri) {
         stopPreviewAudio();
         String title = getDisplayNameFromUri(uri);
-        String finalUriString = uri.toString();
+        String ext = extractExtension(title);
 
-        // Copy audio file into app's private storage so Android NEVER blocks playback later
+        if (stagedAudioFile != null && stagedAudioFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            stagedAudioFile.delete();
+        }
+
+        File tempDest = new File(getCacheDir(), "staged_alarm_" + System.currentTimeMillis() + ext);
+        boolean copied = copyUriToFileBulletproof(uri, tempDest);
+
+        if (!copied || !verifyAudioPlayable(tempDest)) {
+            if (tempDest.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempDest.delete();
+            }
+            Toast.makeText(this, "Cannot read from this picker! Try '1. File Manager / Downloads'.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        stagedAudioFile = tempDest;
+        stagedAudioTitle = title;
+        ringtoneNameTv.setText(title + " (Unsaved)");
+        ringtoneNameTv.setTextColor(Color.parseColor("#FDE047"));
+
+        btnSaveRingtone.setBackground(makeRoundedBox(Color.parseColor("#10B981"), Color.parseColor("#6EE7B7"), 14));
+        Toast.makeText(this, "Selected: " + title + " — Tap 'Save' to lock!", Toast.LENGTH_LONG).show();
+    }
+
+    private void commitStagedAudioPermanently() {
+        stopPreviewAudio();
+        if (stagedAudioFile == null || !stagedAudioFile.exists() || stagedAudioFile.length() <= 512) {
+            Toast.makeText(this, "No new audio selected! Tap 'Change' first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String ext = extractExtension(stagedAudioTitle);
+        File permanentDest = new File(getFilesDir(), "saved_alarm_" + System.currentTimeMillis() + ext);
+
+        boolean moved = false;
+        try (FileInputStream fis = new FileInputStream(stagedAudioFile);
+             FileOutputStream fos = new FileOutputStream(permanentDest, false)) {
+            byte[] buf = new byte[16384];
+            int len;
+            while ((len = fis.read(buf)) != -1) {
+                fos.write(buf, 0, len);
+            }
+            fos.flush();
+            if (permanentDest.exists() && permanentDest.length() > 512) {
+                moved = true;
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (!moved || !verifyAudioPlayable(permanentDest)) {
+            Toast.makeText(this, "Failed to save audio file. Please try again.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        File[] existingFiles = getFilesDir().listFiles();
+        if (existingFiles != null) {
+            for (File f : existingFiles) {
+                if ((f.getName().startsWith("saved_alarm_") || f.getName().startsWith("custom_alarm_"))
+                        && !f.getAbsolutePath().equals(permanentDest.getAbsolutePath())) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        }
+
+        //noinspection ResultOfMethodCallIgnored
+        stagedAudioFile.delete();
+        stagedAudioFile = null;
+
+        String finalUriString = Uri.fromFile(permanentDest).toString();
+        CreditIntelligenceEngine.getPrefs(this).edit()
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_URI, finalUriString)
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, stagedAudioTitle)
+                .apply();
+
+        ringtoneNameTv.setText(stagedAudioTitle);
+        ringtoneNameTv.setTextColor(Color.WHITE);
+        btnSaveRingtone.setBackground(makeRoundedBox(Color.parseColor("#059669"), Color.TRANSPARENT, 14));
+        Toast.makeText(this, "SAVED PERMANENTLY: " + stagedAudioTitle, Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean copyUriToFileBulletproof(Uri uri, File destFile) {
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in != null) {
-                File destFile = new File(getFilesDir(), "custom_alarm_sound.audio");
-                try (FileOutputStream out = new FileOutputStream(destFile)) {
-                    byte[] buffer = new byte[8192];
+                try (FileOutputStream out = new FileOutputStream(destFile, false)) {
+                    byte[] buffer = new byte[16384];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
                         out.write(buffer, 0, read);
                     }
+                    out.flush();
                 }
-                if (destFile.exists() && destFile.length() > 0) {
-                    finalUriString = Uri.fromFile(destFile).toString();
+                if (destFile.exists() && destFile.length() > 512) {
+                    return true;
                 }
             }
         } catch (Exception ignored) {
         }
 
-        CreditIntelligenceEngine.getPrefs(this).edit()
-                .putString(CreditIntelligenceEngine.KEY_RINGTONE_URI, finalUriString)
-                .putString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, title)
-                .apply();
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (pfd != null) {
+                try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+                     FileOutputStream fos = new FileOutputStream(destFile, false)) {
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    while ((read = fis.read(buffer)) != -1) {
+                        fos.write(buffer, 0, read);
+                    }
+                    fos.flush();
+                }
+                if (destFile.exists() && destFile.length() > 512) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
 
-        ringtoneNameTv.setText(title);
-        Toast.makeText(this, "Saved Permanently: " + title, Toast.LENGTH_SHORT).show();
+        String resolvedPath = resolveFilePathFromUri(uri);
+        if (!TextUtils.isEmpty(resolvedPath)) {
+            File src = new File(resolvedPath);
+            if (src.exists() && src.canRead()) {
+                try (FileInputStream fis = new FileInputStream(src);
+                     FileOutputStream fos = new FileOutputStream(destFile, false)) {
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    while ((read = fis.read(buffer)) != -1) {
+                        fos.write(buffer, 0, read);
+                    }
+                    fos.flush();
+                    if (destFile.exists() && destFile.length() > 512) {
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private String resolveFilePathFromUri(Uri uri) {
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
+            return uri.getPath();
+        }
+        try (Cursor cursor = getContentResolver().query(uri, new String[]{MediaStore.Audio.Media.DATA}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA);
+                if (idx >= 0) {
+                    return cursor.getString(idx);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private boolean verifyAudioPlayable(File audioFile) {
+        if (audioFile == null || !audioFile.exists() || audioFile.length() <= 512) return false;
+        MediaPlayer testMp = new MediaPlayer();
+        try (FileInputStream fis = new FileInputStream(audioFile)) {
+            testMp.setDataSource(fis.getFD());
+            testMp.prepare();
+            return testMp.getDuration() > 0;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try {
+                testMp.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private String extractExtension(String filename) {
+        if (!TextUtils.isEmpty(filename)) {
+            int dot = filename.lastIndexOf('.');
+            if (dot >= 0 && dot < filename.length() - 1) {
+                String ext = filename.substring(dot).toLowerCase(Locale.ENGLISH);
+                if (ext.length() <= 6) return ext;
+            }
+        }
+        return ".mp3";
     }
 
     private String getDisplayNameFromUri(Uri uri) {
-        try {
-            Ringtone rt = RingtoneManager.getRingtone(this, uri);
-            if (rt != null) {
-                String t = rt.getTitle(this);
-                if (!TextUtils.isEmpty(t) && !t.toLowerCase(Locale.ENGLISH).contains("unknown")) {
-                    return t;
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
         try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
@@ -192,8 +392,22 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {
         }
 
+        try {
+            Ringtone rt = RingtoneManager.getRingtone(this, uri);
+            if (rt != null) {
+                String t = rt.getTitle(this);
+                if (!TextUtils.isEmpty(t) && !t.toLowerCase(Locale.ENGLISH).contains("unknown")) {
+                    return t;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
         String last = uri.getLastPathSegment();
-        return !TextUtils.isEmpty(last) ? last : "Custom Alarm Sound";
+        if (!TextUtils.isEmpty(last) && last.contains("/")) {
+            last = last.substring(last.lastIndexOf('/') + 1);
+        }
+        return !TextUtils.isEmpty(last) ? last : "Custom Alarm Audio.mp3";
     }
 
     private void togglePreviewAudio() {
@@ -202,13 +416,22 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         try {
-            Uri toneUri = getEffectiveAlarmUri();
+            File targetFile = getEffectiveAudioFile();
             previewPlayer = new MediaPlayer();
             previewPlayer.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build());
-            previewPlayer.setDataSource(this, toneUri);
+
+            if (targetFile != null && targetFile.exists() && targetFile.length() > 512) {
+                try (FileInputStream fis = new FileInputStream(targetFile)) {
+                    previewPlayer.setDataSource(fis.getFD());
+                }
+            } else {
+                Uri fallbackUri = CreditIntelligenceEngine.getSelectedRingtoneUri(this);
+                previewPlayer.setDataSource(this, fallbackUri);
+            }
+
             previewPlayer.setLooping(false);
             previewPlayer.setOnCompletionListener(mp -> stopPreviewAudio());
             previewPlayer.prepare();
@@ -237,11 +460,25 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private Uri getEffectiveAlarmUri() {
-        File localFile = new File(getFilesDir(), "custom_alarm_sound.audio");
-        if (localFile.exists() && localFile.length() > 0) {
-            return Uri.fromFile(localFile);
+    private File getEffectiveAudioFile() {
+        if (stagedAudioFile != null && stagedAudioFile.exists() && stagedAudioFile.length() > 512) {
+            return stagedAudioFile;
         }
+        File[] existingFiles = getFilesDir().listFiles();
+        if (existingFiles != null) {
+            for (File f : existingFiles) {
+                if ((f.getName().startsWith("saved_alarm_") || f.getName().startsWith("custom_alarm_"))
+                        && f.length() > 512) {
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
+    private Uri getEffectiveAlarmUri() {
+        File f = getEffectiveAudioFile();
+        if (f != null) return Uri.fromFile(f);
         return CreditIntelligenceEngine.getSelectedRingtoneUri(this);
     }
 
@@ -405,7 +642,7 @@ public class MainActivity extends AppCompatActivity {
         modeCard.addView(schedBtnRow);
         controlsWrapper.addView(modeCard);
 
-        // 5. Credit Amount & Intent Card (With Save & Lock Toggle)
+        // 5. Credit Amount & Intent Card
         LinearLayout filterCard = makeCard();
         LinearLayout filterHeaderRow = new LinearLayout(this);
         filterHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -466,9 +703,9 @@ public class MainActivity extends AppCompatActivity {
         filterCard.addView(testToolsRow);
         controlsWrapper.addView(filterCard);
 
-        // 6. Ringtone Selector, Compact Play Preview Button & Ring Duration Card (Permissions button removed)
+        // 6. Ringtone Selector (Play + Side-by-Side Change & Save + Compact LED Flash Toggle)
         LinearLayout soundCard = makeCard();
-        soundCard.addView(makeSectionHeader("3. RINGTONE & RING DURATION"));
+        soundCard.addView(makeSectionHeader("3. RINGTONE, DURATION & LED FLASH"));
 
         LinearLayout tonePreviewRow = new LinearLayout(this);
         tonePreviewRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -495,8 +732,19 @@ public class MainActivity extends AppCompatActivity {
         tonePreviewRow.addView(btnPreviewRingtone);
         soundCard.addView(tonePreviewRow);
 
-        btnSelectRingtone = makeActionButton("Select Custom Ringtone / Audio File", Color.parseColor("#6D28D9"));
-        soundCard.addView(btnSelectRingtone);
+        // Side-by-side Change (Left) & Save (Right) Buttons
+        LinearLayout changeSaveRow = new LinearLayout(this);
+        changeSaveRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        btnChangeRingtone = makeActionButton("Change", Color.parseColor("#6D28D9"));
+        btnSaveRingtone = makeActionButton("Save", Color.parseColor("#059669"));
+
+        btnChangeRingtone.setLayoutParams(halfParams);
+        btnSaveRingtone.setLayoutParams(halfParams);
+
+        changeSaveRow.addView(btnChangeRingtone);
+        changeSaveRow.addView(btnSaveRingtone);
+        soundCard.addView(changeSaveRow);
 
         TextView durLabel = new TextView(this);
         durLabel.setText("Alarm Ring Duration (Once Triggered):");
@@ -526,9 +774,32 @@ public class MainActivity extends AppCompatActivity {
         durRow.addView(btnDurUnlimited);
         soundCard.addView(durRow);
 
+        // Compact, Neat LED Flash Blink Toggle Row right below Ring Duration
+        LinearLayout compactFlashRow = new LinearLayout(this);
+        compactFlashRow.setOrientation(LinearLayout.HORIZONTAL);
+        compactFlashRow.setGravity(Gravity.CENTER_VERTICAL);
+        compactFlashRow.setBackground(makeRoundedBox(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 14));
+        compactFlashRow.setPadding(20, 12, 18, 12);
+        LinearLayout.LayoutParams flashBoxParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        flashBoxParams.setMargins(0, 16, 0, 0);
+        compactFlashRow.setLayoutParams(flashBoxParams);
+
+        TextView flashLabelTv = new TextView(this);
+        flashLabelTv.setText("🔦 LED Flash Blink (With Alarm)");
+        flashLabelTv.setTextColor(Color.parseColor("#FDE047"));
+        flashLabelTv.setTextSize(13f);
+        flashLabelTv.setTypeface(Typeface.DEFAULT_BOLD);
+        flashLabelTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        compactFlashRow.addView(flashLabelTv);
+
+        flashBlinkSwitch = new Switch(this);
+        compactFlashRow.addView(flashBlinkSwitch);
+        soundCard.addView(compactFlashRow);
+
         controlsWrapper.addView(soundCard);
 
-        // 7. Compact Popup Trigger for Scan & Rejected Logs (No Endless Page Scroll)
+        // 7. Compact Popup Trigger for Scan & Rejected Logs
         LinearLayout logCard = makeCard();
         logCard.addView(makeSectionHeader("4. LIVE SCAN & REJECTED LOGS"));
 
@@ -559,6 +830,13 @@ public class MainActivity extends AppCompatActivity {
             updateMasterLockVisuals(isChecked);
             ensureServiceMatchesMasterSwitch();
             Toast.makeText(this, isChecked ? "Master Guard ACTIVATED" : "Master Guard TURNED OFF", Toast.LENGTH_SHORT).show();
+        });
+
+        flashBlinkSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isBindingUi) return;
+            CreditIntelligenceEngine.getPrefs(this).edit()
+                    .putBoolean(KEY_FLASH_BLINK_ON, isChecked).apply();
+            Toast.makeText(this, isChecked ? "LED Flash Blink ON" : "LED Flash Blink OFF", Toast.LENGTH_SHORT).show();
         });
 
         switch247.setOnCheckedChangeListener((buttonView, isChecked) -> {
@@ -619,16 +897,8 @@ public class MainActivity extends AppCompatActivity {
         btnSandboxSim.setOnClickListener(v -> showLiveSandboxSimulatorDialog());
 
         btnPreviewRingtone.setOnClickListener(v -> togglePreviewAudio());
-
-        btnSelectRingtone.setOnClickListener(v -> {
-            stopPreviewAudio();
-            Intent intent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
-            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL);
-            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select Bank Credit Alarm Tone");
-            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
-            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, getEffectiveAlarmUri());
-            ringtoneLauncher.launch(intent);
-        });
+        btnChangeRingtone.setOnClickListener(v -> showAudioSourceChooserDialog());
+        btnSaveRingtone.setOnClickListener(v -> commitStagedAudioPermanently());
 
         btnDur5.setOnClickListener(v -> setRingDuration(5));
         btnDur10.setOnClickListener(v -> setRingDuration(10));
@@ -820,6 +1090,7 @@ public class MainActivity extends AppCompatActivity {
         SharedPreferences p = CreditIntelligenceEngine.getPrefs(this);
         boolean masterOn = p.getBoolean(CreditIntelligenceEngine.KEY_MASTER_ON, false);
         masterSwitch.setChecked(masterOn);
+        flashBlinkSwitch.setChecked(p.getBoolean(KEY_FLASH_BLINK_ON, true));
         switch247.setChecked(p.getBoolean(CreditIntelligenceEngine.KEY_MODE_24_7, true));
         switchSchedule.setChecked(p.getBoolean(CreditIntelligenceEngine.KEY_MODE_SCHEDULE, false));
 
@@ -829,6 +1100,7 @@ public class MainActivity extends AppCompatActivity {
 
         String toneName = p.getString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, "System Default Alarm");
         ringtoneNameTv.setText(toneName);
+        ringtoneNameTv.setTextColor(Color.WHITE);
 
         updateScheduleLabels();
         highlightDurationButton(p.getInt(CreditIntelligenceEngine.KEY_ALARM_DURATION_MIN, 0));
@@ -924,8 +1196,8 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage("1. Turn ON the top Master Power Switch.\n\n"
                         + "2. Choose either '24/7 Always ON Mode' or set an active 'Calendar Schedule Mode'.\n\n"
                         + "3. Tap 'Edit Settings' to set your Minimum and Maximum credit limits, then tap 'Save & Lock'.\n\n"
-                        + "4. Select your custom ringtone/audio and tap '▶ Play' to verify the sound.\n\n"
-                        + "5. Tap 'Live SMS Simulator' or send a real bank credit message, then tap 'View All Scan & Rejected Logs' to check results.")
+                        + "4. Tap 'Change', select any audio file, verify with '▶ Play', tap 'Save', and enable '🔦 LED Flash Blink' if desired.\n\n"
+                        + "5. Tap 'Live SMS Simulator' to test full-screen alarm & camera flash immediately.")
                 .setPositiveButton("Close", (dialog, which) -> dialog.dismiss())
                 .show();
     }
@@ -939,12 +1211,13 @@ public class MainActivity extends AppCompatActivity {
 
         new AlertDialog.Builder(this)
                 .setTitle("Live SMS Intelligence Simulator")
-                .setMessage("Test how the AI engine parses any SMS message right now:")
+                .setMessage("Test how the AI engine parses any SMS message right now (triggers instantly every time):")
                 .setView(input)
                 .setPositiveButton("Simulate Scan", (dialog, which) -> {
                     String simMsg = input.getText().toString().trim();
                     if (!simMsg.isEmpty()) {
-                        AlarmGuardService.processIncomingMessage(this, "SIMULATOR-TEST", simMsg, "Sandbox");
+                        String uniqueSimBody = simMsg + "\u200B" + System.currentTimeMillis();
+                        AlarmGuardService.processIncomingMessage(this, "SIMULATOR-TEST", uniqueSimBody, "Sandbox");
                         updateLogSummaryCount();
                     }
                 })
@@ -987,6 +1260,13 @@ public class MainActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
             }
         }
         if (!needed.isEmpty()) {
