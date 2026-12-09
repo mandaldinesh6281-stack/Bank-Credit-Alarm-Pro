@@ -11,9 +11,12 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
@@ -21,7 +24,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
+import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -43,6 +46,9 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -53,31 +59,29 @@ import java.util.Locale;
 public class MainActivity extends AppCompatActivity {
 
     private Switch masterSwitch, switch247, switchSchedule;
-    private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText;
-    private LinearLayout errorBoxContainer, controlsWrapper, logsListContainer;
-    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnSelectRingtone;
+    private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText, logSummaryTv;
+    private LinearLayout errorBoxContainer, controlsWrapper;
+    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnSelectRingtone, btnPreviewRingtone;
     private Button btnDur5, btnDur10, btnDur15, btnDurUnlimited;
-    private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnClearAllLogs, btnPermissions;
+    private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnOpenLogsPopup;
     private EditText etMinAmount, etMaxAmount, etSampleSms;
 
     private final Handler clockHandler = new Handler(Looper.getMainLooper());
     private Runnable clockRunnable;
     private boolean isBindingUi = false;
     private boolean areInputsLocked = true;
+    private MediaPlayer previewPlayer;
 
     private final ActivityResultLauncher<Intent> ringtoneLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
                     Uri uri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+                    if (uri == null && result.getData().getData() != null) {
+                        uri = result.getData().getData();
+                    }
                     if (uri != null) {
-                        Ringtone rt = RingtoneManager.getRingtone(this, uri);
-                        String title = (rt != null) ? rt.getTitle(this) : "Custom Alarm Tone";
-                        CreditIntelligenceEngine.getPrefs(this).edit()
-                                .putString(CreditIntelligenceEngine.KEY_RINGTONE_URI, uri.toString())
-                                .putString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, title)
-                                .apply();
-                        ringtoneNameTv.setText("Selected Tone: " + title);
+                        saveCustomRingtonePermanently(uri);
                     }
                 }
             }
@@ -87,7 +91,7 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onReceive(Context context, Intent intent) {
             refreshErrorBanner();
-            renderScanLogs();
+            updateLogSummaryCount();
         }
     };
 
@@ -112,13 +116,14 @@ public class MainActivity extends AppCompatActivity {
                     new IntentFilter("com.dinesh.bankcreditalarm.REFRESH_LOGS"));
         }
         refreshErrorBanner();
-        renderScanLogs();
+        updateLogSummaryCount();
         ensureServiceMatchesMasterSwitch();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        stopPreviewAudio();
         try {
             unregisterReceiver(logRefreshReceiver);
         } catch (Exception ignored) {
@@ -127,8 +132,117 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        stopPreviewAudio();
         if (clockRunnable != null) clockHandler.removeCallbacks(clockRunnable);
         super.onDestroy();
+    }
+
+    private void saveCustomRingtonePermanently(Uri uri) {
+        stopPreviewAudio();
+        String title = getDisplayNameFromUri(uri);
+        String finalUriString = uri.toString();
+
+        // Copy audio file into app's private storage so Android NEVER blocks playback later
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in != null) {
+                File destFile = new File(getFilesDir(), "custom_alarm_sound.audio");
+                try (FileOutputStream out = new FileOutputStream(destFile)) {
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                    }
+                }
+                if (destFile.exists() && destFile.length() > 0) {
+                    finalUriString = Uri.fromFile(destFile).toString();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        CreditIntelligenceEngine.getPrefs(this).edit()
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_URI, finalUriString)
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, title)
+                .apply();
+
+        ringtoneNameTv.setText(title);
+        Toast.makeText(this, "Saved Permanently: " + title, Toast.LENGTH_SHORT).show();
+    }
+
+    private String getDisplayNameFromUri(Uri uri) {
+        try {
+            Ringtone rt = RingtoneManager.getRingtone(this, uri);
+            if (rt != null) {
+                String t = rt.getTitle(this);
+                if (!TextUtils.isEmpty(t) && !t.toLowerCase(Locale.ENGLISH).contains("unknown")) {
+                    return t;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = cursor.getString(idx);
+                    if (!TextUtils.isEmpty(name)) return name;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        String last = uri.getLastPathSegment();
+        return !TextUtils.isEmpty(last) ? last : "Custom Alarm Sound";
+    }
+
+    private void togglePreviewAudio() {
+        if (previewPlayer != null) {
+            stopPreviewAudio();
+            return;
+        }
+        try {
+            Uri toneUri = getEffectiveAlarmUri();
+            previewPlayer = new MediaPlayer();
+            previewPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            previewPlayer.setDataSource(this, toneUri);
+            previewPlayer.setLooping(false);
+            previewPlayer.setOnCompletionListener(mp -> stopPreviewAudio());
+            previewPlayer.prepare();
+            previewPlayer.start();
+
+            btnPreviewRingtone.setText("⏹ Stop");
+            btnPreviewRingtone.setBackground(makeRoundedBox(Color.parseColor("#DC2626"), Color.TRANSPARENT, 14));
+        } catch (Exception e) {
+            stopPreviewAudio();
+            Toast.makeText(this, "Unable to play selected audio", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void stopPreviewAudio() {
+        if (previewPlayer != null) {
+            try {
+                if (previewPlayer.isPlaying()) previewPlayer.stop();
+                previewPlayer.release();
+            } catch (Exception ignored) {
+            }
+            previewPlayer = null;
+        }
+        if (btnPreviewRingtone != null) {
+            btnPreviewRingtone.setText("▶ Play");
+            btnPreviewRingtone.setBackground(makeRoundedBox(Color.parseColor("#059669"), Color.TRANSPARENT, 14));
+        }
+    }
+
+    private Uri getEffectiveAlarmUri() {
+        File localFile = new File(getFilesDir(), "custom_alarm_sound.audio");
+        if (localFile.exists() && localFile.length() > 0) {
+            return Uri.fromFile(localFile);
+        }
+        return CreditIntelligenceEngine.getSelectedRingtoneUri(this);
     }
 
     private void buildCompleteDashboard() {
@@ -139,11 +253,9 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(32, 36, 32, 60);
-
-        // Tap anywhere outside to clear focus & hide keyboard
         root.setOnClickListener(v -> hideKeyboardAndClearFocus());
 
-        // 1. Header & Real-Time Calendar Clock
+        // 1. Header, Author Signature & Real-Time Calendar Clock
         TextView titleTv = new TextView(this);
         titleTv.setText("BANK CREDIT ALARM PRO");
         titleTv.setTextColor(Color.WHITE);
@@ -151,13 +263,21 @@ public class MainActivity extends AppCompatActivity {
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(titleTv);
 
+        TextView authorTv = new TextView(this);
+        authorTv.setText("Created by DINESH MANDAL");
+        authorTv.setTextColor(Color.parseColor("#34D399"));
+        authorTv.setTextSize(13.5f);
+        authorTv.setTypeface(Typeface.DEFAULT_BOLD);
+        authorTv.setPadding(0, 4, 0, 2);
+        root.addView(authorTv);
+
         liveClockTv = new TextView(this);
         liveClockTv.setTextColor(Color.parseColor("#38BDF8"));
         liveClockTv.setTextSize(13f);
-        liveClockTv.setPadding(0, 6, 0, 20);
+        liveClockTv.setPadding(0, 4, 0, 20);
         root.addView(liveClockTv);
 
-        // 2. Dismissible Red Error Banner (with X button)
+        // 2. Dismissible Red Error Banner
         errorBoxContainer = new LinearLayout(this);
         errorBoxContainer.setOrientation(LinearLayout.HORIZONTAL);
         errorBoxContainer.setGravity(Gravity.CENTER_VERTICAL);
@@ -220,7 +340,6 @@ public class MainActivity extends AppCompatActivity {
         masterCard.addView(masterRow);
         root.addView(masterCard);
 
-        // Wrapper for all lower controls (Locked when Master Switch is OFF)
         controlsWrapper = new LinearLayout(this);
         controlsWrapper.setOrientation(LinearLayout.VERTICAL);
 
@@ -286,7 +405,7 @@ public class MainActivity extends AppCompatActivity {
         modeCard.addView(schedBtnRow);
         controlsWrapper.addView(modeCard);
 
-        // 5. Mandatory Amount Range & Bank Sample Intelligence Card (With Save & Lock Toggle)
+        // 5. Credit Amount & Intent Card (With Save & Lock Toggle)
         LinearLayout filterCard = makeCard();
         LinearLayout filterHeaderRow = new LinearLayout(this);
         filterHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -311,8 +430,8 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout amountRow = new LinearLayout(this);
         amountRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        etMinAmount = makeInputBox("Min Amount (e.g. 20000)", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        etMaxAmount = makeInputBox("Max Amount (e.g. 100000)", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etMinAmount = makeInputBox("Min Amount (e.g. 15000)", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        etMaxAmount = makeInputBox("Max Amount (e.g. 35000)", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         LinearLayout.LayoutParams halfParams = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         halfParams.setMargins(6, 0, 6, 0);
         etMinAmount.setLayoutParams(halfParams);
@@ -347,17 +466,36 @@ public class MainActivity extends AppCompatActivity {
         filterCard.addView(testToolsRow);
         controlsWrapper.addView(filterCard);
 
-        // 6. Ringtone Selector & Alarm Ring Duration Card
+        // 6. Ringtone Selector, Compact Play Preview Button & Ring Duration Card (Permissions button removed)
         LinearLayout soundCard = makeCard();
         soundCard.addView(makeSectionHeader("3. RINGTONE & RING DURATION"));
 
-        ringtoneNameTv = new TextView(this);
-        ringtoneNameTv.setTextColor(Color.parseColor("#CBD5E1"));
-        ringtoneNameTv.setTextSize(13f);
-        ringtoneNameTv.setPadding(0, 8, 0, 14);
-        soundCard.addView(ringtoneNameTv);
+        LinearLayout tonePreviewRow = new LinearLayout(this);
+        tonePreviewRow.setOrientation(LinearLayout.HORIZONTAL);
+        tonePreviewRow.setGravity(Gravity.CENTER_VERTICAL);
+        tonePreviewRow.setBackground(makeRoundedBox(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 14));
+        tonePreviewRow.setPadding(20, 14, 16, 14);
+        LinearLayout.LayoutParams toneRowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        toneRowParams.setMargins(0, 12, 0, 14);
+        tonePreviewRow.setLayoutParams(toneRowParams);
 
-        btnSelectRingtone = makeActionButton("Select Custom Ringtone / Alarm Sound", Color.parseColor("#6D28D9"));
+        ringtoneNameTv = new TextView(this);
+        ringtoneNameTv.setTextColor(Color.WHITE);
+        ringtoneNameTv.setTextSize(13f);
+        ringtoneNameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        ringtoneNameTv.setMaxLines(1);
+        ringtoneNameTv.setEllipsize(TextUtils.TruncateAt.END);
+        ringtoneNameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        tonePreviewRow.addView(ringtoneNameTv);
+
+        btnPreviewRingtone = makeActionButton("▶ Play", Color.parseColor("#059669"));
+        btnPreviewRingtone.setPadding(24, 12, 24, 12);
+        btnPreviewRingtone.setTextSize(12f);
+        tonePreviewRow.addView(btnPreviewRingtone);
+        soundCard.addView(tonePreviewRow);
+
+        btnSelectRingtone = makeActionButton("Select Custom Ringtone / Audio File", Color.parseColor("#6D28D9"));
         soundCard.addView(btnSelectRingtone);
 
         TextView durLabel = new TextView(this);
@@ -388,40 +526,20 @@ public class MainActivity extends AppCompatActivity {
         durRow.addView(btnDurUnlimited);
         soundCard.addView(durRow);
 
-        btnPermissions = makeActionButton("Check & Grant Background Permissions", Color.parseColor("#334155"));
-        LinearLayout.LayoutParams permParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        permParams.setMargins(0, 20, 0, 0);
-        btnPermissions.setLayoutParams(permParams);
-        soundCard.addView(btnPermissions);
-
         controlsWrapper.addView(soundCard);
 
-        // 7. Live Scanned & Rejected Message Diagnostic Box
+        // 7. Compact Popup Trigger for Scan & Rejected Logs (No Endless Page Scroll)
         LinearLayout logCard = makeCard();
-        LinearLayout logHeaderRow = new LinearLayout(this);
-        logHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
-        logHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+        logCard.addView(makeSectionHeader("4. LIVE SCAN & REJECTED LOGS"));
 
-        TextView logTitle = makeSectionHeader("4. LIVE SCAN & REJECTED LOGS");
-        logTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        logHeaderRow.addView(logTitle);
+        logSummaryTv = new TextView(this);
+        logSummaryTv.setTextColor(Color.parseColor("#94A3B8"));
+        logSummaryTv.setTextSize(12f);
+        logSummaryTv.setPadding(0, 8, 0, 14);
+        logCard.addView(logSummaryTv);
 
-        btnClearAllLogs = makeActionButton("Clear All", Color.parseColor("#B91C1C"));
-        btnClearAllLogs.setPadding(24, 14, 24, 14);
-        logHeaderRow.addView(btnClearAllLogs);
-        logCard.addView(logHeaderRow);
-
-        TextView logSub = new TextView(this);
-        logSub.setText("Green border = Matched & Triggered | Red border = Rejected with exact reason");
-        logSub.setTextColor(Color.parseColor("#94A3B8"));
-        logSub.setTextSize(12f);
-        logSub.setPadding(0, 6, 0, 16);
-        logCard.addView(logSub);
-
-        logsListContainer = new LinearLayout(this);
-        logsListContainer.setOrientation(LinearLayout.VERTICAL);
-        logCard.addView(logsListContainer);
+        btnOpenLogsPopup = makeActionButton("View All Scan & Rejected Logs (0)", Color.parseColor("#1E40AF"));
+        logCard.addView(btnOpenLogsPopup);
 
         controlsWrapper.addView(logCard);
         root.addView(controlsWrapper);
@@ -477,7 +595,6 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "Schedule Date & Time Reset to 0", Toast.LENGTH_SHORT).show();
         });
 
-        // Save & Lock / Edit Toggle Button
         btnSaveLockInputs.setOnClickListener(v -> {
             if (areInputsLocked) {
                 setInputsLockState(false);
@@ -501,13 +618,15 @@ public class MainActivity extends AppCompatActivity {
         btnTestGuide.setOnClickListener(v -> showTestAlarmGuideDialog());
         btnSandboxSim.setOnClickListener(v -> showLiveSandboxSimulatorDialog());
 
+        btnPreviewRingtone.setOnClickListener(v -> togglePreviewAudio());
+
         btnSelectRingtone.setOnClickListener(v -> {
+            stopPreviewAudio();
             Intent intent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
             intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL);
             intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select Bank Credit Alarm Tone");
             intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
-            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI,
-                    CreditIntelligenceEngine.getSelectedRingtoneUri(this));
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, getEffectiveAlarmUri());
             ringtoneLauncher.launch(intent);
         });
 
@@ -516,13 +635,143 @@ public class MainActivity extends AppCompatActivity {
         btnDur15.setOnClickListener(v -> setRingDuration(15));
         btnDurUnlimited.setOnClickListener(v -> setRingDuration(0));
 
-        btnPermissions.setOnClickListener(v -> openAllPermissionSteps());
+        btnOpenLogsPopup.setOnClickListener(v -> showScanLogsPopupDialog());
+    }
 
-        btnClearAllLogs.setOnClickListener(v -> {
+    private void showScanLogsPopupDialog() {
+        List<CreditIntelligenceEngine.ScanLogItem> logs = CreditIntelligenceEngine.getScanLogs(this);
+
+        LinearLayout dialogRoot = new LinearLayout(this);
+        dialogRoot.setOrientation(LinearLayout.VERTICAL);
+        dialogRoot.setBackgroundColor(Color.parseColor("#0F172A"));
+        dialogRoot.setPadding(28, 28, 28, 24);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(0, 0, 0, 16);
+
+        TextView headerTitle = new TextView(this);
+        headerTitle.setText("ALL SCANNED & REJECTED LOGS (" + logs.size() + ")");
+        headerTitle.setTextColor(Color.parseColor("#38BDF8"));
+        headerTitle.setTextSize(14f);
+        headerTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        headerTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        headerRow.addView(headerTitle);
+
+        Button btnClearAll = makeActionButton("Clear All", Color.parseColor("#B91C1C"));
+        btnClearAll.setPadding(20, 12, 20, 12);
+        btnClearAll.setTextSize(12f);
+        headerRow.addView(btnClearAll);
+        dialogRoot.addView(headerRow);
+
+        ScrollView popupScroll = new ScrollView(this);
+        LinearLayout listHolder = new LinearLayout(this);
+        listHolder.setOrientation(LinearLayout.VERTICAL);
+        popupScroll.addView(listHolder);
+
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 950);
+        popupScroll.setLayoutParams(scrollParams);
+        dialogRoot.addView(popupScroll);
+
+        Runnable populateList = new Runnable() {
+            @Override
+            public void run() {
+                listHolder.removeAllViews();
+                List<CreditIntelligenceEngine.ScanLogItem> currentLogs = CreditIntelligenceEngine.getScanLogs(MainActivity.this);
+                headerTitle.setText("ALL SCANNED & REJECTED LOGS (" + currentLogs.size() + ")");
+                updateLogSummaryCount();
+
+                if (currentLogs.isEmpty()) {
+                    TextView empty = new TextView(MainActivity.this);
+                    empty.setText("No scanned messages yet. Incoming SMS and bank emails will appear here.");
+                    empty.setTextColor(Color.parseColor("#94A3B8"));
+                    empty.setTextSize(13f);
+                    empty.setPadding(8, 24, 8, 24);
+                    listHolder.addView(empty);
+                    return;
+                }
+
+                for (CreditIntelligenceEngine.ScanLogItem item : currentLogs) {
+                    LinearLayout card = new LinearLayout(MainActivity.this);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    int borderColor = item.matched ? Color.parseColor("#10B981") : Color.parseColor("#EF4444");
+                    int bgColor = item.matched ? Color.parseColor("#064E3B") : Color.parseColor("#450A0A");
+                    card.setBackground(makeRoundedBox(bgColor, borderColor, 14));
+                    card.setPadding(22, 18, 22, 18);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    lp.setMargins(0, 0, 0, 14);
+                    card.setLayoutParams(lp);
+
+                    LinearLayout topRow = new LinearLayout(MainActivity.this);
+                    topRow.setOrientation(LinearLayout.HORIZONTAL);
+                    topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                    TextView metaTv = new TextView(MainActivity.this);
+                    metaTv.setText(item.sender + "  •  " + item.timestamp);
+                    metaTv.setTextColor(Color.parseColor("#E2E8F0"));
+                    metaTv.setTextSize(11.5f);
+                    metaTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    metaTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                    topRow.addView(metaTv);
+
+                    TextView delBtn = new TextView(MainActivity.this);
+                    delBtn.setText("DELETE");
+                    delBtn.setTextColor(Color.parseColor("#FCA5A5"));
+                    delBtn.setTextSize(11f);
+                    delBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                    delBtn.setPadding(16, 4, 4, 4);
+                    delBtn.setOnClickListener(v -> {
+                        CreditIntelligenceEngine.deleteSingleLog(MainActivity.this, item.id);
+                        this.run();
+                    });
+                    topRow.addView(delBtn);
+                    card.addView(topRow);
+
+                    TextView bodyTv = new TextView(MainActivity.this);
+                    bodyTv.setText(item.body);
+                    bodyTv.setTextColor(Color.WHITE);
+                    bodyTv.setTextSize(12.5f);
+                    bodyTv.setPadding(0, 8, 0, 10);
+                    card.addView(bodyTv);
+
+                    TextView reasonTv = new TextView(MainActivity.this);
+                    reasonTv.setText((item.matched ? "✅ " : "❌ REJECTED — ") + item.reason);
+                    reasonTv.setTextColor(item.matched ? Color.parseColor("#A7F3D0") : Color.parseColor("#FECACA"));
+                    reasonTv.setTextSize(12f);
+                    reasonTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    card.addView(reasonTv);
+
+                    listHolder.addView(card);
+                }
+            }
+        };
+
+        btnClearAll.setOnClickListener(v -> {
             CreditIntelligenceEngine.clearAllLogs(this);
-            renderScanLogs();
+            populateList.run();
             Toast.makeText(this, "All scan logs cleared", Toast.LENGTH_SHORT).show();
         });
+
+        populateList.run();
+
+        new AlertDialog.Builder(this)
+                .setView(dialogRoot)
+                .setPositiveButton("Close Box", (d, w) -> d.dismiss())
+                .show();
+    }
+
+    private void updateLogSummaryCount() {
+        List<CreditIntelligenceEngine.ScanLogItem> logs = CreditIntelligenceEngine.getScanLogs(this);
+        int matchedCount = 0;
+        for (CreditIntelligenceEngine.ScanLogItem item : logs) {
+            if (item.matched) matchedCount++;
+        }
+        int rejectedCount = logs.size() - matchedCount;
+        logSummaryTv.setText("Total Saved: " + logs.size() + "  (✅ Matched: " + matchedCount + "  |  ❌ Rejected: " + rejectedCount + ")");
+        btnOpenLogsPopup.setText("View All Scan & Rejected Logs (" + logs.size() + ")");
     }
 
     private void setInputsLockState(boolean lock) {
@@ -574,17 +823,18 @@ public class MainActivity extends AppCompatActivity {
         switch247.setChecked(p.getBoolean(CreditIntelligenceEngine.KEY_MODE_24_7, true));
         switchSchedule.setChecked(p.getBoolean(CreditIntelligenceEngine.KEY_MODE_SCHEDULE, false));
 
-        etMinAmount.setText(p.getString(CreditIntelligenceEngine.KEY_MIN_AMOUNT, "20000"));
-        etMaxAmount.setText(p.getString(CreditIntelligenceEngine.KEY_MAX_AMOUNT, "100000"));
+        etMinAmount.setText(p.getString(CreditIntelligenceEngine.KEY_MIN_AMOUNT, "15000"));
+        etMaxAmount.setText(p.getString(CreditIntelligenceEngine.KEY_MAX_AMOUNT, "35000"));
         etSampleSms.setText(p.getString(CreditIntelligenceEngine.KEY_SAMPLE_PATTERN, ""));
 
         String toneName = p.getString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, "System Default Alarm");
-        ringtoneNameTv.setText("Selected Tone: " + toneName);
+        ringtoneNameTv.setText(toneName);
 
         updateScheduleLabels();
         highlightDurationButton(p.getInt(CreditIntelligenceEngine.KEY_ALARM_DURATION_MIN, 0));
         updateMasterLockVisuals(masterOn);
-        setInputsLockState(true); // Start safely locked with no blinking cursor
+        setInputsLockState(true);
+        updateLogSummaryCount();
         isBindingUi = false;
     }
 
@@ -593,6 +843,8 @@ public class MainActivity extends AppCompatActivity {
         setViewHierarchyEnabled(controlsWrapper, masterOn);
         if (masterOn) {
             setInputsLockState(areInputsLocked);
+        } else {
+            stopPreviewAudio();
         }
     }
 
@@ -672,8 +924,8 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage("1. Turn ON the top Master Power Switch.\n\n"
                         + "2. Choose either '24/7 Always ON Mode' or set an active 'Calendar Schedule Mode'.\n\n"
                         + "3. Tap 'Edit Settings' to set your Minimum and Maximum credit limits, then tap 'Save & Lock'.\n\n"
-                        + "4. Send a real bank-style credit SMS from another phone or tap 'Live SMS Simulator'.\n\n"
-                        + "5. Check Section 4 below to see whether the message was Matched (Green) or Rejected (Red).")
+                        + "4. Select your custom ringtone/audio and tap '▶ Play' to verify the sound.\n\n"
+                        + "5. Tap 'Live SMS Simulator' or send a real bank credit message, then tap 'View All Scan & Rejected Logs' to check results.")
                 .setPositiveButton("Close", (dialog, which) -> dialog.dismiss())
                 .show();
     }
@@ -681,7 +933,7 @@ public class MainActivity extends AppCompatActivity {
     private void showLiveSandboxSimulatorDialog() {
         EditText input = new EditText(this);
         input.setHint("Type or paste any bank SMS to test...");
-        input.setText("Dear Customer, Your A/C XXXXX4046 has a credit by Transfer of Rs 25,000.00 on 10/12/26. Avl Bal Rs 25,500.00.");
+        input.setText("Dear Customer, Your A/C XXXXX4046 has a credit by Transfer of Rs 25,000.00 on 10/12/26. Avl Bal Rs 25,500.00.-SBI");
         input.setMinLines(3);
         input.setPadding(32, 24, 32, 24);
 
@@ -693,86 +945,11 @@ public class MainActivity extends AppCompatActivity {
                     String simMsg = input.getText().toString().trim();
                     if (!simMsg.isEmpty()) {
                         AlarmGuardService.processIncomingMessage(this, "SIMULATOR-TEST", simMsg, "Sandbox");
+                        updateLogSummaryCount();
                     }
                 })
                 .setNegativeButton("Close", (dialog, which) -> dialog.dismiss())
                 .show();
-    }
-
-    private void renderScanLogs() {
-        logsListContainer.removeAllViews();
-        List<CreditIntelligenceEngine.ScanLogItem> logs = CreditIntelligenceEngine.getScanLogs(this);
-        if (logs.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("No scanned messages yet. Incoming SMS and notifications will appear here.");
-            empty.setTextColor(Color.parseColor("#64748B"));
-            empty.setTextSize(13f);
-            empty.setPadding(8, 16, 8, 16);
-            logsListContainer.addView(empty);
-            return;
-        }
-
-        for (CreditIntelligenceEngine.ScanLogItem item : logs) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            int borderColor = item.matched ? Color.parseColor("#10B981") : Color.parseColor("#EF4444");
-            int bgColor = item.matched ? Color.parseColor("#064E3B") : Color.parseColor("#450A0A");
-            card.setBackground(makeRoundedBox(bgColor, borderColor, 16));
-            card.setPadding(24, 20, 24, 20);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, 0, 16);
-            card.setLayoutParams(lp);
-
-            LinearLayout topRow = new LinearLayout(this);
-            topRow.setOrientation(LinearLayout.HORIZONTAL);
-            topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-            TextView metaTv = new TextView(this);
-            metaTv.setText(item.sender + "  •  " + item.timestamp);
-            metaTv.setTextColor(Color.parseColor("#E2E8F0"));
-            metaTv.setTextSize(12f);
-            metaTv.setTypeface(Typeface.DEFAULT_BOLD);
-            metaTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            topRow.addView(metaTv);
-
-            TextView delBtn = new TextView(this);
-            delBtn.setText("DELETE");
-            delBtn.setTextColor(Color.parseColor("#FCA5A5"));
-            delBtn.setTextSize(11f);
-            delBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            delBtn.setPadding(16, 6, 8, 6);
-            delBtn.setOnClickListener(v -> {
-                CreditIntelligenceEngine.deleteSingleLog(this, item.id);
-                renderScanLogs();
-            });
-            topRow.addView(delBtn);
-            card.addView(topRow);
-
-            TextView bodyTv = new TextView(this);
-            bodyTv.setText(item.body);
-            bodyTv.setTextColor(Color.WHITE);
-            bodyTv.setTextSize(13f);
-            bodyTv.setPadding(0, 10, 0, 12);
-            card.addView(bodyTv);
-
-            View indicatorLine = new View(this);
-            LinearLayout.LayoutParams lineParams = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 6);
-            lineParams.setMargins(0, 0, 0, 8);
-            indicatorLine.setLayoutParams(lineParams);
-            indicatorLine.setBackgroundColor(borderColor);
-            card.addView(indicatorLine);
-
-            TextView reasonTv = new TextView(this);
-            reasonTv.setText((item.matched ? "✅ " : "❌ REJECTED — ") + item.reason);
-            reasonTv.setTextColor(item.matched ? Color.parseColor("#A7F3D0") : Color.parseColor("#FECACA"));
-            reasonTv.setTextSize(12f);
-            reasonTv.setTypeface(Typeface.DEFAULT_BOLD);
-            card.addView(reasonTv);
-
-            logsListContainer.addView(card);
-        }
     }
 
     private void refreshErrorBanner() {
@@ -815,40 +992,6 @@ public class MainActivity extends AppCompatActivity {
         if (!needed.isEmpty()) {
             ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
         }
-    }
-
-    private void openAllPermissionSteps() {
-        checkAndPromptPermissionsOnLaunch();
-        new AlertDialog.Builder(this)
-                .setTitle("Background & Lock-Screen Setup")
-                .setMessage("To ensure alarms never fail when screen is locked or cleared from recents, please verify:\n\n"
-                        + "1. Battery Optimization: Set to 'No Restrictions'\n"
-                        + "2. Display Over Other Apps: Allow\n"
-                        + "3. Notification Access: Enable for Bank Credit Alarm")
-                .setPositiveButton("Battery Settings", (d, w) -> {
-                    try {
-                        Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                        i.setData(Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Exception e) {
-                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                    }
-                })
-                .setNeutralButton("Overlay & Lock Screen", (d, w) -> {
-                    try {
-                        Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Exception ignored) {
-                    }
-                })
-                .setNegativeButton("Notification Access", (d, w) -> {
-                    try {
-                        startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-                    } catch (Exception ignored) {
-                    }
-                })
-                .show();
     }
 
     private void startLiveCalendarClock() {
