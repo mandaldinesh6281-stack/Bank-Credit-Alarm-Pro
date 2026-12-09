@@ -2,10 +2,14 @@ package com.dinesh.bankcreditalarm;
 
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.RingtoneManager;
@@ -14,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.Gravity;
@@ -25,13 +30,22 @@ import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
 
 import java.io.File;
+import java.io.FileInputStream;
 
 public class AlarmActivity extends AppCompatActivity {
 
     private MediaPlayer mediaPlayer;
     private Vibrator vibrator;
+    private PowerManager.WakeLock wakeLock;
     private final Handler durationHandler = new Handler(Looper.getMainLooper());
+    private final Handler flashHandler = new Handler(Looper.getMainLooper());
     private Runnable autoStopRunnable;
+    private Runnable flashBlinkRunnable;
+
+    private CameraManager cameraManager;
+    private String backCameraId;
+    private boolean isTorchOn = false;
+    private boolean isAlarmActive = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -45,12 +59,27 @@ public class AlarmActivity extends AppCompatActivity {
         if (sender == null) sender = "Bank Alert";
         if (body == null) body = "Bank credit transaction detected.";
 
+        // Clean invisible simulator marker if present
+        body = body.replaceAll("\u200B\\d+$", "");
+
         buildFullScreenAlarmUi(amount, sender, body);
         startLoudAlarmAndVibration();
+        startCameraFlashBlinkIfEnabled();
         scheduleAutoStopIfConfigured();
     }
 
     private void wakeScreenAndBypassLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "BankCreditAlarm:AlarmWakeLock");
+                wakeLock.acquire(15 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
@@ -122,7 +151,6 @@ public class AlarmActivity extends AppCompatActivity {
         durInfo.setPadding(0, 0, 0, 28);
         root.addView(durInfo);
 
-        // Only Main Confirm & Stop Button (Snooze button permanently removed)
         Button stopBtn = new Button(this);
         stopBtn.setText("TAP TO CONFIRM & STOP ALARM");
         stopBtn.setTextColor(Color.parseColor("#7F1D1D"));
@@ -136,53 +164,130 @@ public class AlarmActivity extends AppCompatActivity {
         setContentView(root);
     }
 
-    private Uri resolveCustomAlarmUri() {
-        // 1. First check permanently saved local audio copy (100% immune to Android URI permission loss)
-        File localAudio = new File(getFilesDir(), "custom_alarm_sound.audio");
-        if (localAudio.exists() && localAudio.length() > 0) {
-            return Uri.fromFile(localAudio);
-        }
+    private void startCameraFlashBlinkIfEnabled() {
+        boolean flashEnabled = CreditIntelligenceEngine.getPrefs(this)
+                .getBoolean(MainActivity.KEY_FLASH_BLINK_ON, true);
+        if (!flashEnabled) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)) return;
 
-        // 2. Next check saved URI in preferences
-        Uri savedUri = CreditIntelligenceEngine.getSelectedRingtoneUri(this);
-        if (savedUri != null) {
-            return savedUri;
-        }
+        try {
+            cameraManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            if (cameraManager != null) {
+                for (String id : cameraManager.getCameraIdList()) {
+                    CameraCharacteristics chars = cameraManager.getCameraCharacteristics(id);
+                    Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                    Integer lensFacing = chars.get(CameraCharacteristics.LENS_FACING);
+                    if (Boolean.TRUE.equals(hasFlash) && lensFacing != null
+                            && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                        backCameraId = id;
+                        break;
+                    }
+                }
+                if (backCameraId == null) {
+                    for (String id : cameraManager.getCameraIdList()) {
+                        Boolean hasFlash = cameraManager.getCameraCharacteristics(id)
+                                .get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                        if (Boolean.TRUE.equals(hasFlash)) {
+                            backCameraId = id;
+                            break;
+                        }
+                    }
+                }
+            }
 
-        // 3. Fallback to system alarm tone
-        Uri defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-        return defAlarm != null ? defAlarm : RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            if (backCameraId != null) {
+                flashBlinkRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlarmActive) return;
+                        try {
+                            isTorchOn = !isTorchOn;
+                            cameraManager.setTorchMode(backCameraId, isTorchOn);
+                        } catch (Exception ignored) {
+                        }
+                        flashHandler.postDelayed(this, 250L);
+                    }
+                };
+                flashHandler.post(flashBlinkRunnable);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void stopCameraFlash() {
+        if (flashBlinkRunnable != null) {
+            flashHandler.removeCallbacks(flashBlinkRunnable);
+        }
+        try {
+            if (cameraManager != null && backCameraId != null) {
+                cameraManager.setTorchMode(backCameraId, false);
+            }
+        } catch (Exception ignored) {
+        }
+        isTorchOn = false;
+    }
+
+    private File findSavedAudioFile() {
+        File[] existingFiles = getFilesDir().listFiles();
+        if (existingFiles != null) {
+            for (File f : existingFiles) {
+                if ((f.getName().startsWith("saved_alarm_") || f.getName().startsWith("custom_alarm_"))
+                        && f.length() > 512) {
+                    return f;
+                }
+            }
+        }
+        return null;
     }
 
     private void startLoudAlarmAndVibration() {
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            AudioAttributes alarmAttrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+
             if (am != null) {
                 int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
                 am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioFocusRequest focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                            .setAudioAttributes(alarmAttrs)
+                            .build();
+                    am.requestAudioFocus(focusRequest);
+                }
             }
 
-            Uri alarmUri = resolveCustomAlarmUri();
             mediaPlayer = new MediaPlayer();
-            mediaPlayer.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build());
+            mediaPlayer.setAudioAttributes(alarmAttrs);
+            mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
 
-            try {
-                if ("file".equalsIgnoreCase(alarmUri.getScheme()) && alarmUri.getPath() != null) {
-                    mediaPlayer.setDataSource(alarmUri.getPath());
-                } else {
-                    mediaPlayer.setDataSource(this, alarmUri);
+            boolean sourceSet = false;
+            File savedFile = findSavedAudioFile();
+            if (savedFile != null && savedFile.exists()) {
+                try (FileInputStream fis = new FileInputStream(savedFile)) {
+                    mediaPlayer.setDataSource(fis.getFD());
+                    sourceSet = true;
+                } catch (Exception ignored) {
                 }
-            } catch (Exception primaryEx) {
-                Uri fallback = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            }
+
+            if (!sourceSet) {
+                Uri savedUri = CreditIntelligenceEngine.getSelectedRingtoneUri(this);
+                try {
+                    mediaPlayer.setDataSource(this, savedUri);
+                    sourceSet = true;
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (!sourceSet) {
+                Uri defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                if (defAlarm == null) defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
                 mediaPlayer.reset();
-                mediaPlayer.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build());
-                mediaPlayer.setDataSource(this, fallback);
+                mediaPlayer.setAudioAttributes(alarmAttrs);
+                mediaPlayer.setDataSource(this, defAlarm);
             }
 
             mediaPlayer.setLooping(true);
@@ -217,6 +322,8 @@ public class AlarmActivity extends AppCompatActivity {
     }
 
     private void stopAlarmAndClose() {
+        isAlarmActive = false;
+        stopCameraFlash();
         if (autoStopRunnable != null) durationHandler.removeCallbacks(autoStopRunnable);
         if (mediaPlayer != null) {
             try {
@@ -229,6 +336,12 @@ public class AlarmActivity extends AppCompatActivity {
         if (vibrator != null) {
             try {
                 vibrator.cancel();
+            } catch (Exception ignored) {
+            }
+        }
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.release();
             } catch (Exception ignored) {
             }
         }
