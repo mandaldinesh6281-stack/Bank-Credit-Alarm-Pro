@@ -21,7 +21,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -29,6 +28,7 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -57,12 +57,13 @@ public class MainActivity extends AppCompatActivity {
     private LinearLayout errorBoxContainer, controlsWrapper, logsListContainer;
     private Button btnPickStart, btnPickEnd, btnResetSchedule, btnSelectRingtone;
     private Button btnDur5, btnDur10, btnDur15, btnDurUnlimited;
-    private Button btnTestGuide, btnSandboxSim, btnClearAllLogs, btnPermissions;
+    private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnClearAllLogs, btnPermissions;
     private EditText etMinAmount, etMaxAmount, etSampleSms;
 
     private final Handler clockHandler = new Handler(Looper.getMainLooper());
     private Runnable clockRunnable;
     private boolean isBindingUi = false;
+    private boolean areInputsLocked = true;
 
     private final ActivityResultLauncher<Intent> ringtoneLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
@@ -138,6 +139,9 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(32, 36, 32, 60);
+
+        // Tap anywhere outside to clear focus & hide keyboard
+        root.setOnClickListener(v -> hideKeyboardAndClearFocus());
 
         // 1. Header & Real-Time Calendar Clock
         TextView titleTv = new TextView(this);
@@ -220,7 +224,7 @@ public class MainActivity extends AppCompatActivity {
         controlsWrapper = new LinearLayout(this);
         controlsWrapper.setOrientation(LinearLayout.VERTICAL);
 
-        // 4. Operation Mode Card (Mutually Exclusive 24/7 vs Schedule + Reset)
+        // 4. Operation Mode Card
         LinearLayout modeCard = makeCard();
         modeCard.addView(makeSectionHeader("1. OPERATION MODE & CALENDAR SCHEDULE"));
 
@@ -282,15 +286,26 @@ public class MainActivity extends AppCompatActivity {
         modeCard.addView(schedBtnRow);
         controlsWrapper.addView(modeCard);
 
-        // 5. Mandatory Amount Range & Bank Sample Intelligence Card
+        // 5. Mandatory Amount Range & Bank Sample Intelligence Card (With Save & Lock Toggle)
         LinearLayout filterCard = makeCard();
-        filterCard.addView(makeSectionHeader("2. CREDIT AMOUNT RANGE & SMART INTENT"));
+        LinearLayout filterHeaderRow = new LinearLayout(this);
+        filterHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView filterHeaderTv = makeSectionHeader("2. CREDIT AMOUNT & INTENT");
+        filterHeaderTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        filterHeaderRow.addView(filterHeaderTv);
+
+        btnSaveLockInputs = makeActionButton("Edit Settings", Color.parseColor("#D97706"));
+        btnSaveLockInputs.setPadding(24, 14, 24, 14);
+        filterHeaderRow.addView(btnSaveLockInputs);
+        filterCard.addView(filterHeaderRow);
 
         TextView rangeNote = new TextView(this);
-        rangeNote.setText("Ignores 'Avl Bal' & Ref Numbers. Triggers ONLY on real credited amount within limit:");
+        rangeNote.setText("Ignores 'Avl Bal' & Ref Numbers. Tap 'Edit Settings' to modify values:");
         rangeNote.setTextColor(Color.parseColor("#94A3B8"));
         rangeNote.setTextSize(12f);
-        rangeNote.setPadding(0, 6, 0, 14);
+        rangeNote.setPadding(0, 8, 0, 14);
         filterCard.addView(rangeNote);
 
         LinearLayout amountRow = new LinearLayout(this);
@@ -308,7 +323,7 @@ public class MainActivity extends AppCompatActivity {
         filterCard.addView(amountRow);
 
         TextView sampleLabel = new TextView(this);
-        sampleLabel.setText("Sample Bank Credit SMS (Optional context anchor):");
+        sampleLabel.setText("Sample Bank Credit SMS / Mail (Locked when saved):");
         sampleLabel.setTextColor(Color.parseColor("#CBD5E1"));
         sampleLabel.setTextSize(13f);
         sampleLabel.setPadding(0, 18, 0, 8);
@@ -420,6 +435,7 @@ public class MainActivity extends AppCompatActivity {
     private void attachListeners() {
         masterSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (isBindingUi) return;
+            hideKeyboardAndClearFocus();
             CreditIntelligenceEngine.getPrefs(this).edit()
                     .putBoolean(CreditIntelligenceEngine.KEY_MASTER_ON, isChecked).apply();
             updateMasterLockVisuals(isChecked);
@@ -430,9 +446,7 @@ public class MainActivity extends AppCompatActivity {
         switch247.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (isBindingUi) return;
             isBindingUi = true;
-            if (isChecked) {
-                switchSchedule.setChecked(false);
-            }
+            if (isChecked) switchSchedule.setChecked(false);
             CreditIntelligenceEngine.getPrefs(this).edit()
                     .putBoolean(CreditIntelligenceEngine.KEY_MODE_24_7, isChecked)
                     .putBoolean(CreditIntelligenceEngine.KEY_MODE_SCHEDULE, switchSchedule.isChecked())
@@ -443,9 +457,7 @@ public class MainActivity extends AppCompatActivity {
         switchSchedule.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (isBindingUi) return;
             isBindingUi = true;
-            if (isChecked) {
-                switch247.setChecked(false);
-            }
+            if (isChecked) switch247.setChecked(false);
             CreditIntelligenceEngine.getPrefs(this).edit()
                     .putBoolean(CreditIntelligenceEngine.KEY_MODE_SCHEDULE, isChecked)
                     .putBoolean(CreditIntelligenceEngine.KEY_MODE_24_7, switch247.isChecked())
@@ -463,6 +475,23 @@ public class MainActivity extends AppCompatActivity {
                     .apply();
             updateScheduleLabels();
             Toast.makeText(this, "Schedule Date & Time Reset to 0", Toast.LENGTH_SHORT).show();
+        });
+
+        // Save & Lock / Edit Toggle Button
+        btnSaveLockInputs.setOnClickListener(v -> {
+            if (areInputsLocked) {
+                setInputsLockState(false);
+                etMinAmount.requestFocus();
+                Toast.makeText(this, "Edit Mode Unlocked — Make changes & tap Save & Lock", Toast.LENGTH_SHORT).show();
+            } else {
+                CreditIntelligenceEngine.getPrefs(this).edit()
+                        .putString(CreditIntelligenceEngine.KEY_MIN_AMOUNT, etMinAmount.getText().toString().trim())
+                        .putString(CreditIntelligenceEngine.KEY_MAX_AMOUNT, etMaxAmount.getText().toString().trim())
+                        .putString(CreditIntelligenceEngine.KEY_SAMPLE_PATTERN, etSampleSms.getText().toString().trim())
+                        .apply();
+                setInputsLockState(true);
+                Toast.makeText(this, "Saved & Locked! Accidental edits disabled.", Toast.LENGTH_SHORT).show();
+            }
         });
 
         etMinAmount.addTextChangedListener(new SimpleTextSaver(CreditIntelligenceEngine.KEY_MIN_AMOUNT));
@@ -496,6 +525,47 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void setInputsLockState(boolean lock) {
+        areInputsLocked = lock;
+        applyEditTextLock(etMinAmount, !lock);
+        applyEditTextLock(etMaxAmount, !lock);
+        applyEditTextLock(etSampleSms, !lock);
+
+        if (lock) {
+            hideKeyboardAndClearFocus();
+            btnSaveLockInputs.setText("Edit Settings");
+            btnSaveLockInputs.setBackground(makeRoundedBox(Color.parseColor("#D97706"), Color.TRANSPARENT, 14));
+        } else {
+            btnSaveLockInputs.setText("Save & Lock");
+            btnSaveLockInputs.setBackground(makeRoundedBox(Color.parseColor("#10B981"), Color.TRANSPARENT, 14));
+        }
+    }
+
+    private void applyEditTextLock(EditText et, boolean editable) {
+        et.setFocusable(editable);
+        et.setFocusableInTouchMode(editable);
+        et.setCursorVisible(editable);
+        et.setLongClickable(editable);
+        et.setBackground(makeRoundedBox(
+                editable ? Color.parseColor("#0F172A") : Color.parseColor("#162032"),
+                editable ? Color.parseColor("#10B981") : Color.parseColor("#334155"),
+                14));
+        if (!editable) {
+            et.clearFocus();
+        }
+    }
+
+    private void hideKeyboardAndClearFocus() {
+        View current = getCurrentFocus();
+        if (current != null) {
+            current.clearFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(current.getWindowToken(), 0);
+            }
+        }
+    }
+
     private void bindStateFromPrefs() {
         isBindingUi = true;
         SharedPreferences p = CreditIntelligenceEngine.getPrefs(this);
@@ -514,12 +584,16 @@ public class MainActivity extends AppCompatActivity {
         updateScheduleLabels();
         highlightDurationButton(p.getInt(CreditIntelligenceEngine.KEY_ALARM_DURATION_MIN, 0));
         updateMasterLockVisuals(masterOn);
+        setInputsLockState(true); // Start safely locked with no blinking cursor
         isBindingUi = false;
     }
 
     private void updateMasterLockVisuals(boolean masterOn) {
         controlsWrapper.setAlpha(masterOn ? 1.0f : 0.42f);
         setViewHierarchyEnabled(controlsWrapper, masterOn);
+        if (masterOn) {
+            setInputsLockState(areInputsLocked);
+        }
     }
 
     private void setViewHierarchyEnabled(View view, boolean enabled) {
@@ -592,20 +666,18 @@ public class MainActivity extends AppCompatActivity {
         schedEndTv.setText("End Date & Time:   " + CreditIntelligenceEngine.formatDateTime(e));
     }
 
-    // Guide Popup with ONLY Close button (No copy button)
     private void showTestAlarmGuideDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("Test Alarm Guide")
                 .setMessage("1. Turn ON the top Master Power Switch.\n\n"
                         + "2. Choose either '24/7 Always ON Mode' or set an active 'Calendar Schedule Mode'.\n\n"
-                        + "3. Enter your Minimum and Maximum credit amount limits.\n\n"
-                        + "4. Send a real bank-style credit SMS from another phone (e.g. 'Dear Customer, Your A/C XXXXX4046 has a credit by Transfer of Rs 25,000.00 on 10/12/26. Avl Bal Rs 25,500.00.') or use the Live SMS Simulator button.\n\n"
+                        + "3. Tap 'Edit Settings' to set your Minimum and Maximum credit limits, then tap 'Save & Lock'.\n\n"
+                        + "4. Send a real bank-style credit SMS from another phone or tap 'Live SMS Simulator'.\n\n"
                         + "5. Check Section 4 below to see whether the message was Matched (Green) or Rejected (Red).")
                 .setPositiveButton("Close", (dialog, which) -> dialog.dismiss())
                 .show();
     }
 
-    // Built-in Live Sandbox Simulator to test any SMS instantly
     private void showLiveSandboxSimulatorDialog() {
         EditText input = new EditText(this);
         input.setHint("Type or paste any bank SMS to test...");
@@ -652,7 +724,6 @@ public class MainActivity extends AppCompatActivity {
             lp.setMargins(0, 0, 0, 16);
             card.setLayoutParams(lp);
 
-            // Top row: Sender + Timestamp + Individual Delete Button
             LinearLayout topRow = new LinearLayout(this);
             topRow.setOrientation(LinearLayout.HORIZONTAL);
             topRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -678,7 +749,6 @@ public class MainActivity extends AppCompatActivity {
             topRow.addView(delBtn);
             card.addView(topRow);
 
-            // Message body
             TextView bodyTv = new TextView(this);
             bodyTv.setText(item.body);
             bodyTv.setTextColor(Color.WHITE);
@@ -686,7 +756,6 @@ public class MainActivity extends AppCompatActivity {
             bodyTv.setPadding(0, 10, 0, 12);
             card.addView(bodyTv);
 
-            // Bottom visual diagnostic line (Long Green Line for Match / Red Border Line for Reject)
             View indicatorLine = new View(this);
             LinearLayout.LayoutParams lineParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 6);
@@ -794,7 +863,6 @@ public class MainActivity extends AppCompatActivity {
         clockHandler.post(clockRunnable);
     }
 
-    // UI Helper Builders
     private LinearLayout makeCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
