@@ -2,6 +2,7 @@ package com.dinesh.bankcreditalarm;
 
 import android.app.Notification;
 import android.content.ComponentName;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
@@ -9,6 +10,17 @@ import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 
 public class BankNotificationListener extends NotificationListenerService {
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                requestRebind(new ComponentName(this, BankNotificationListener.class));
+            }
+        } catch (Exception ignored) {
+        }
+        return START_STICKY;
+    }
 
     @Override
     public void onListenerConnected() {
@@ -39,26 +51,31 @@ public class BankNotificationListener extends NotificationListenerService {
         }
 
         try {
-            Bundle extras = sbn.getNotification().extras;
-            if (extras == null) return;
+            Notification notif = sbn.getNotification();
+            Bundle extras = notif.extras;
 
-            CharSequence titleCs = extras.getCharSequence(Notification.EXTRA_TITLE);
-            CharSequence bigTitleCs = extras.getCharSequence(Notification.EXTRA_TITLE_BIG);
-            CharSequence textCs = extras.getCharSequence(Notification.EXTRA_TEXT);
-            CharSequence bigTextCs = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
-            CharSequence subTextCs = extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
-            CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            CharSequence titleCs = extras != null ? extras.getCharSequence(Notification.EXTRA_TITLE) : null;
+            CharSequence bigTitleCs = extras != null ? extras.getCharSequence(Notification.EXTRA_TITLE_BIG) : null;
+            CharSequence textCs = extras != null ? extras.getCharSequence(Notification.EXTRA_TEXT) : null;
+            CharSequence bigTextCs = extras != null ? extras.getCharSequence(Notification.EXTRA_BIG_TEXT) : null;
+            CharSequence subTextCs = extras != null ? extras.getCharSequence(Notification.EXTRA_SUB_TEXT) : null;
+            CharSequence infoTextCs = extras != null ? extras.getCharSequence(Notification.EXTRA_INFO_TEXT) : null;
+            CharSequence summaryTextCs = extras != null ? extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT) : null;
+            CharSequence[] textLines = extras != null ? extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES) : null;
+            CharSequence tickerCs = notif.tickerText;
 
             String sender = !TextUtils.isEmpty(bigTitleCs)
-                    ? bigTitleCs.toString().replace("\u200B", "").trim()
+                    ? cleanText(bigTitleCs)
                     : (!TextUtils.isEmpty(titleCs)
-                    ? titleCs.toString().replace("\u200B", "").trim()
+                    ? cleanText(titleCs)
                     : sbn.getPackageName());
 
             StringBuilder bodyBuilder = new StringBuilder();
             appendUnique(bodyBuilder, bigTextCs);
             appendUnique(bodyBuilder, textCs);
             appendUnique(bodyBuilder, subTextCs);
+            appendUnique(bodyBuilder, infoTextCs);
+            appendUnique(bodyBuilder, summaryTextCs);
 
             if (textLines != null) {
                 for (CharSequence line : textLines) {
@@ -66,17 +83,26 @@ public class BankNotificationListener extends NotificationListenerService {
                 }
             }
 
-            String body = bodyBuilder.toString().replace("\u200B", "").trim();
+            if (bodyBuilder.length() == 0) {
+                appendUnique(bodyBuilder, tickerCs);
+            }
+
+            String body = cleanText(bodyBuilder.toString());
             if (!TextUtils.isEmpty(body)) {
                 AlarmGuardService.processIncomingMessage(this, sender, body, "Notification");
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            CreditIntelligenceEngine.setSystemError(this, "Notification Listener Error: " + e.getMessage());
         }
     }
 
+    private String cleanText(CharSequence cs) {
+        if (cs == null) return "";
+        return cs.toString().replace("\u200B", "").trim();
+    }
+
     private void appendUnique(StringBuilder sb, CharSequence cs) {
-        if (cs == null) return;
-        String clean = cs.toString().replace("\u200B", "").trim();
+        String clean = cleanText(cs);
         if (!clean.isEmpty() && sb.indexOf(clean) == -1) {
             if (sb.length() > 0) {
                 sb.append(" ");
