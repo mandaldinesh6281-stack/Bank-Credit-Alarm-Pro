@@ -22,9 +22,11 @@ import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.Gravity;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
@@ -88,6 +90,7 @@ public class AlarmActivity extends AppCompatActivity {
                 km.requestDismissKeyguard(this, null);
             }
         }
+
         getWindow().addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                         | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
@@ -99,9 +102,9 @@ public class AlarmActivity extends AppCompatActivity {
     private void buildFullScreenAlarmUi(String amount, String sender, String body) {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
         root.setBackgroundColor(Color.parseColor("#7F1D1D"));
-        root.setPadding(44, 60, 44, 60);
+        root.setPadding(44, 44, 44, 40);
 
         TextView badge = new TextView(this);
         badge.setText("BANK CREDIT ALERT");
@@ -112,32 +115,40 @@ public class AlarmActivity extends AppCompatActivity {
         root.addView(badge);
 
         TextView amountTv = new TextView(this);
-        amountTv.setText("₹ " + amount);
+        amountTv.setText("\u20B9 " + amount);
         amountTv.setTextColor(Color.WHITE);
-        amountTv.setTextSize(42f);
+        amountTv.setTextSize(36f);
         amountTv.setTypeface(Typeface.DEFAULT_BOLD);
         amountTv.setGravity(Gravity.CENTER);
-        amountTv.setPadding(0, 24, 0, 12);
+        amountTv.setPadding(0, 16, 0, 8);
         root.addView(amountTv);
 
         TextView senderTv = new TextView(this);
         senderTv.setText("From: " + sender);
-        senderTv.setTextColor(Color.parseColor("#FCA5A5"));
+        senderTv.setTextColor(Color.parseColor("#FECACA"));
         senderTv.setTextSize(16f);
         senderTv.setGravity(Gravity.CENTER);
+        senderTv.setPadding(0, 0, 0, 16);
         root.addView(senderTv);
+
+        ScrollView bodyScrollView = new ScrollView(this);
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollParams.setMargins(0, 8, 0, 16);
+        bodyScrollView.setLayoutParams(scrollParams);
+        bodyScrollView.setFillViewport(false);
 
         TextView bodyBox = new TextView(this);
         bodyBox.setText(body);
         bodyBox.setTextColor(Color.WHITE);
         bodyBox.setTextSize(14f);
-        bodyBox.setBackground(makeRoundedBox(Color.parseColor("#991B1B"), 18));
-        bodyBox.setPadding(28, 24, 28, 24);
-        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        bodyParams.setMargins(0, 32, 0, 36);
-        bodyBox.setLayoutParams(bodyParams);
-        root.addView(bodyBox);
+        bodyBox.setBackground(makeRoundedBox(Color.parseColor("#991B1B"), 20));
+        bodyBox.setPadding(24, 20, 24, 20);
+        bodyBox.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        bodyScrollView.addView(bodyBox);
+        root.addView(bodyScrollView);
 
         int durMin = CreditIntelligenceEngine.getPrefs(this)
                 .getInt(CreditIntelligenceEngine.KEY_ALARM_DURATION_MIN, 0);
@@ -148,7 +159,7 @@ public class AlarmActivity extends AppCompatActivity {
         durInfo.setTextColor(Color.parseColor("#FDE68A"));
         durInfo.setTextSize(13f);
         durInfo.setGravity(Gravity.CENTER);
-        durInfo.setPadding(0, 0, 0, 28);
+        durInfo.setPadding(0, 0, 0, 14);
         root.addView(durInfo);
 
         Button stopBtn = new Button(this);
@@ -157,7 +168,10 @@ public class AlarmActivity extends AppCompatActivity {
         stopBtn.setTextSize(17f);
         stopBtn.setTypeface(Typeface.DEFAULT_BOLD);
         stopBtn.setBackground(makeRoundedBox(Color.WHITE, 20));
-        stopBtn.setPadding(24, 34, 24, 34);
+        stopBtn.setPadding(24, 28, 24, 28);
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stopBtn.setLayoutParams(btnParams);
         stopBtn.setOnClickListener(v -> stopAlarmAndClose());
         root.addView(stopBtn);
 
@@ -168,7 +182,9 @@ public class AlarmActivity extends AppCompatActivity {
         boolean flashEnabled = CreditIntelligenceEngine.getPrefs(this)
                 .getBoolean(MainActivity.KEY_FLASH_BLINK_ON, true);
         if (!flashEnabled) return;
-        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)) {
+            return;
+        }
 
         try {
             cameraManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
@@ -183,32 +199,33 @@ public class AlarmActivity extends AppCompatActivity {
                         break;
                     }
                 }
+
                 if (backCameraId == null) {
                     for (String id : cameraManager.getCameraIdList()) {
-                        Boolean hasFlash = cameraManager.getCameraCharacteristics(id)
-                                .get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                        CameraCharacteristics chars = cameraManager.getCameraCharacteristics(id);
+                        Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                         if (Boolean.TRUE.equals(hasFlash)) {
                             backCameraId = id;
                             break;
                         }
                     }
                 }
-            }
 
-            if (backCameraId != null) {
-                flashBlinkRunnable = new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!isAlarmActive) return;
-                        try {
-                            isTorchOn = !isTorchOn;
-                            cameraManager.setTorchMode(backCameraId, isTorchOn);
-                        } catch (Exception ignored) {
+                if (backCameraId != null) {
+                    flashBlinkRunnable = new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isAlarmActive) return;
+                            try {
+                                isTorchOn = !isTorchOn;
+                                cameraManager.setTorchMode(backCameraId, isTorchOn);
+                            } catch (Exception ignored) {
+                            }
+                            flashHandler.postDelayed(this, 250L);
                         }
-                        flashHandler.postDelayed(this, 250L);
-                    }
-                };
-                flashHandler.post(flashBlinkRunnable);
+                    };
+                    flashHandler.post(flashBlinkRunnable);
+                }
             }
         } catch (Exception ignored) {
         }
@@ -231,8 +248,8 @@ public class AlarmActivity extends AppCompatActivity {
         File[] existingFiles = getFilesDir().listFiles();
         if (existingFiles != null) {
             for (File f : existingFiles) {
-                if ((f.getName().startsWith("saved_alarm_") || f.getName().startsWith("custom_alarm_"))
-                        && f.length() > 512) {
+                if (f.getName().startsWith("saved_alarm_") || (f.getName().endsWith(".mp3")
+                        && f.length() > 512)) {
                     return f;
                 }
             }
@@ -284,7 +301,7 @@ public class AlarmActivity extends AppCompatActivity {
 
             if (!sourceSet) {
                 Uri defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-                if (defAlarm == null) defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (defAlarm == null) defAlarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
                 mediaPlayer.reset();
                 mediaPlayer.setAudioAttributes(alarmAttrs);
                 mediaPlayer.setDataSource(this, defAlarm);
