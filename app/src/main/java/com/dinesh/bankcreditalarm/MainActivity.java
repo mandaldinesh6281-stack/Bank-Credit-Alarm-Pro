@@ -70,7 +70,7 @@ public class MainActivity extends AppCompatActivity {
     private Switch masterSwitch, flashBlinkSwitch, switch247, switchSchedule;
     private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText, logSummaryTv, healthSummaryTv;
     private LinearLayout errorBoxContainer, controlsWrapper;
-    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnChangeRingtone, btnSaveRingtone, btnPreviewRingtone;
+    private Button btnPickStart, btnPickEnd, btnResetSchedule, btnChangeRingtone, btnSaveRingtone, btnDefaultRingtone, btnPreviewRingtone;
     private Button btnDur5, btnDur10, btnDur15, btnDurUnlimited;
     private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnOpenLogsPopup, btnSystemHealth;
     private EditText etMinAmount, etMaxAmount, etSampleSms;
@@ -281,6 +281,60 @@ public class MainActivity extends AppCompatActivity {
         ringtoneNameTv.setTextColor(Color.WHITE);
         btnSaveRingtone.setBackground(makeRoundedBox(Color.parseColor("#059669"), Color.TRANSPARENT, 14));
         Toast.makeText(this, "SAVED PERMANENTLY: " + stagedAudioTitle, Toast.LENGTH_SHORT).show();
+    }
+
+    private void resetToSystemDefaultAlarmTone() {
+        stopPreviewAudio();
+
+        if (stagedAudioFile != null && stagedAudioFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            stagedAudioFile.delete();
+        }
+        stagedAudioFile = null;
+        stagedAudioTitle = null;
+
+        File[] existingFiles = getFilesDir().listFiles();
+        if (existingFiles != null) {
+            for (File f : existingFiles) {
+                if (f.getName().startsWith("saved_alarm_") || f.getName().startsWith("custom_alarm_")) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        }
+
+        Uri defaultAlarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+        if (defaultAlarmUri == null) {
+            defaultAlarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        }
+        if (defaultAlarmUri == null) {
+            defaultAlarmUri = Settings.System.DEFAULT_ALARM_ALERT_URI;
+        }
+
+        String defaultName = "System Default Alarm";
+        try {
+            if (defaultAlarmUri != null) {
+                Ringtone rt = RingtoneManager.getRingtone(this, defaultAlarmUri);
+                if (rt != null) {
+                    String title = rt.getTitle(this);
+                    if (!TextUtils.isEmpty(title) && !title.toLowerCase(Locale.ENGLISH).contains("unknown")) {
+                        defaultName = title;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        CreditIntelligenceEngine.getPrefs(this).edit()
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_URI,
+                        defaultAlarmUri != null ? defaultAlarmUri.toString() : "")
+                .putString(CreditIntelligenceEngine.KEY_RINGTONE_NAME, defaultName)
+                .apply();
+
+        ringtoneNameTv.setText(defaultName);
+        ringtoneNameTv.setTextColor(Color.WHITE);
+        btnSaveRingtone.setBackground(makeRoundedBox(Color.parseColor("#059669"), Color.TRANSPARENT, 14));
+        Toast.makeText(this, "Cleared custom audio — Default alarm tone set: " + defaultName, Toast.LENGTH_SHORT).show();
     }
 
     private boolean copyUriToFileBulletproof(Uri uri, File destFile) {
@@ -710,7 +764,7 @@ public class MainActivity extends AppCompatActivity {
         filterCard.addView(testToolsRow);
         controlsWrapper.addView(filterCard);
 
-        // 6. Ringtone Selector (Play + Side-by-Side Change & Save + Compact LED Flash Toggle)
+        // 6. Ringtone Selector (Play + Side-by-Side Change & Save + Default Tone + Compact LED Flash Toggle)
         LinearLayout soundCard = makeCard();
         soundCard.addView(makeSectionHeader("3. RINGTONE, DURATION & LED FLASH"));
 
@@ -752,6 +806,13 @@ public class MainActivity extends AppCompatActivity {
         changeSaveRow.addView(btnChangeRingtone);
         changeSaveRow.addView(btnSaveRingtone);
         soundCard.addView(changeSaveRow);
+
+        btnDefaultRingtone = makeActionButton("Default Tone", Color.parseColor("#475569"));
+        LinearLayout.LayoutParams defBtnParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        defBtnParams.setMargins(6, 10, 6, 0);
+        btnDefaultRingtone.setLayoutParams(defBtnParams);
+        soundCard.addView(btnDefaultRingtone);
 
         TextView durLabel = new TextView(this);
         durLabel.setText("Alarm Ring Duration (Once Triggered):");
@@ -922,6 +983,7 @@ public class MainActivity extends AppCompatActivity {
         btnPreviewRingtone.setOnClickListener(v -> togglePreviewAudio());
         btnChangeRingtone.setOnClickListener(v -> showAudioSourceChooserDialog());
         btnSaveRingtone.setOnClickListener(v -> commitStagedAudioPermanently());
+        btnDefaultRingtone.setOnClickListener(v -> resetToSystemDefaultAlarmTone());
 
         btnDur5.setOnClickListener(v -> setRingDuration(5));
         btnDur10.setOnClickListener(v -> setRingDuration(10));
