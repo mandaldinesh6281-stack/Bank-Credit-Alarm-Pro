@@ -2,10 +2,12 @@ package com.dinesh.bankcreditalarm;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlarmManager;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -25,8 +27,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -64,11 +68,11 @@ public class MainActivity extends AppCompatActivity {
     public static final String KEY_FLASH_BLINK_ON = "flash_blink_enabled";
 
     private Switch masterSwitch, flashBlinkSwitch, switch247, switchSchedule;
-    private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText, logSummaryTv;
+    private TextView liveClockTv, schedStartTv, schedEndTv, ringtoneNameTv, errorBoxText, logSummaryTv, healthSummaryTv;
     private LinearLayout errorBoxContainer, controlsWrapper;
     private Button btnPickStart, btnPickEnd, btnResetSchedule, btnChangeRingtone, btnSaveRingtone, btnPreviewRingtone;
     private Button btnDur5, btnDur10, btnDur15, btnDurUnlimited;
-    private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnOpenLogsPopup;
+    private Button btnSaveLockInputs, btnTestGuide, btnSandboxSim, btnOpenLogsPopup, btnSystemHealth;
     private EditText etMinAmount, etMaxAmount, etSampleSms;
 
     private final Handler clockHandler = new Handler(Looper.getMainLooper());
@@ -105,6 +109,7 @@ public class MainActivity extends AppCompatActivity {
         public void onReceive(Context context, Intent intent) {
             refreshErrorBanner();
             updateLogSummaryCount();
+            updateHealthSummaryBadge();
         }
     };
 
@@ -130,6 +135,7 @@ public class MainActivity extends AppCompatActivity {
         }
         refreshErrorBanner();
         updateLogSummaryCount();
+        updateHealthSummaryBadge();
         ensureServiceMatchesMasterSwitch();
     }
 
@@ -541,6 +547,7 @@ public class MainActivity extends AppCompatActivity {
         closeErrBtn.setOnClickListener(v -> {
             CreditIntelligenceEngine.setSystemError(this, "");
             errorBoxContainer.setVisibility(View.GONE);
+            updateHealthSummaryBadge();
         });
         errorBoxContainer.addView(closeErrBtn);
         root.addView(errorBoxContainer);
@@ -813,6 +820,21 @@ public class MainActivity extends AppCompatActivity {
         logCard.addView(btnOpenLogsPopup);
 
         controlsWrapper.addView(logCard);
+
+        // 8. Permission Status & System Health / Diagnostics Box
+        LinearLayout healthCard = makeCard();
+        healthCard.addView(makeSectionHeader("5. PERMISSIONS & SYSTEM HEALTH"));
+
+        healthSummaryTv = new TextView(this);
+        healthSummaryTv.setTextColor(Color.parseColor("#94A3B8"));
+        healthSummaryTv.setTextSize(12f);
+        healthSummaryTv.setPadding(0, 8, 0, 14);
+        healthCard.addView(healthSummaryTv);
+
+        btnSystemHealth = makeActionButton("Check Permissions & System Health", Color.parseColor("#047857"));
+        healthCard.addView(btnSystemHealth);
+
+        controlsWrapper.addView(healthCard);
         root.addView(controlsWrapper);
 
         scrollView.addView(root);
@@ -829,6 +851,7 @@ public class MainActivity extends AppCompatActivity {
                     .putBoolean(CreditIntelligenceEngine.KEY_MASTER_ON, isChecked).apply();
             updateMasterLockVisuals(isChecked);
             ensureServiceMatchesMasterSwitch();
+            updateHealthSummaryBadge();
             Toast.makeText(this, isChecked ? "Master Guard ACTIVATED" : "Master Guard TURNED OFF", Toast.LENGTH_SHORT).show();
         });
 
@@ -906,6 +929,121 @@ public class MainActivity extends AppCompatActivity {
         btnDurUnlimited.setOnClickListener(v -> setRingDuration(0));
 
         btnOpenLogsPopup.setOnClickListener(v -> showScanLogsPopupDialog());
+        btnSystemHealth.setOnClickListener(v -> showPermissionsAndHealthDialog());
+    }
+
+    private List<String> collectSystemIssues() {
+        List<String> issues = new ArrayList<>();
+
+        boolean hasReceiveSms = ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean hasReadSms = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!hasReceiveSms || !hasReadSms) {
+            issues.add("• Missing SMS Permission: RECEIVE_SMS / READ_SMS is not granted. Incoming SMS credit alerts will not work.");
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            boolean hasPostNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+            if (!hasPostNotif) {
+                issues.add("• Missing Notification Permission: POST_NOTIFICATIONS is not granted. Foreground service alerts may be hidden.");
+            }
+        }
+
+        if (!isNotificationListenerEnabled(this)) {
+            issues.add("• Notification Access Disabled: WhatsApp, Gmail & notification bar messages cannot be read until enabled in Notification Access.");
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            issues.add("• Display Over Other Apps Disabled: Full-screen alarm may be blocked over lock screen or other apps.");
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am != null && !am.canScheduleExactAlarms()) {
+                issues.add("• Exact Alarm Permission Missing: Alarms & reminders scheduling may be delayed by Android.");
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                issues.add("• Battery Optimization Active: Screen-off or sleep mode may pause background monitoring.");
+            }
+        }
+
+        boolean masterOn = CreditIntelligenceEngine.getPrefs(this)
+                .getBoolean(CreditIntelligenceEngine.KEY_MASTER_ON, false);
+        if (!masterOn) {
+            issues.add("• Master Power Switch is OFF: Monitoring is currently turned off.");
+        }
+
+        String lastErr = CreditIntelligenceEngine.getSystemError(this);
+        if (!TextUtils.isEmpty(lastErr)) {
+            issues.add("• Recorded Glitch / System Error: " + lastErr.trim());
+        }
+
+        return issues;
+    }
+
+    private void updateHealthSummaryBadge() {
+        if (healthSummaryTv == null || btnSystemHealth == null) return;
+        List<String> issues = collectSystemIssues();
+        if (issues.isEmpty()) {
+            healthSummaryTv.setText("Status: Everything is OK — All permissions & checks passed.");
+            healthSummaryTv.setTextColor(Color.parseColor("#6EE7B7"));
+            btnSystemHealth.setText("Check Permissions & System Health (OK)");
+            btnSystemHealth.setBackground(makeRoundedBox(Color.parseColor("#047857"), Color.TRANSPARENT, 14));
+        } else {
+            healthSummaryTv.setText("Status: " + issues.size() + " issue(s) / missing permission(s) found. Tap to view.");
+            healthSummaryTv.setTextColor(Color.parseColor("#FCA5A5"));
+            btnSystemHealth.setText("Check Permissions & System Health (" + issues.size() + ")");
+            btnSystemHealth.setBackground(makeRoundedBox(Color.parseColor("#B45309"), Color.TRANSPARENT, 14));
+        }
+    }
+
+    private void showPermissionsAndHealthDialog() {
+        List<String> issues = collectSystemIssues();
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setCancelable(true);
+
+        if (issues.isEmpty()) {
+            builder.setTitle("Permissions & System Health");
+            builder.setMessage("Everything is OK!\n\nAll required permissions are permitted and no system errors or glitches were detected.");
+            builder.setPositiveButton("OK", (d, w) -> d.dismiss());
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (String item : issues) {
+                sb.append(item).append("\n\n");
+            }
+            builder.setTitle("Permissions & System Issues (" + issues.size() + ")");
+            builder.setMessage(sb.toString().trim());
+            builder.setPositiveButton("Notification Access", (d, w) -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                } catch (Exception ignored) {
+                }
+            });
+            builder.setNeutralButton("App Settings", (d, w) -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                }
+            });
+            builder.setNegativeButton("Close", (d, w) -> d.dismiss());
+        }
+
+        builder.show();
+    }
+
+    private boolean isNotificationListenerEnabled(Context context) {
+        String flat = Settings.Secure.getString(context.getContentResolver(), "enabled_notification_listeners");
+        if (TextUtils.isEmpty(flat)) return false;
+        ComponentName cn = new ComponentName(context, BankNotificationListener.class);
+        return flat.contains(cn.flattenToString());
     }
 
     private void showScanLogsPopupDialog() {
@@ -1107,6 +1245,7 @@ public class MainActivity extends AppCompatActivity {
         updateMasterLockVisuals(masterOn);
         setInputsLockState(true);
         updateLogSummaryCount();
+        updateHealthSummaryBadge();
         isBindingUi = false;
     }
 
