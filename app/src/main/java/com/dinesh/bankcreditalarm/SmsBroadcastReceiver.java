@@ -3,15 +3,19 @@ package com.dinesh.bankcreditalarm;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.telephony.SmsMessage;
 
 public class SmsBroadcastReceiver extends BroadcastReceiver {
+
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (intent == null || !"android.provider.Telephony.SMS_RECEIVED".equals(intent.getAction())) {
+        if (context == null || intent == null) return;
+        if (!"android.provider.Telephony.SMS_RECEIVED".equals(intent.getAction())) {
             return;
         }
+
         if (!CreditIntelligenceEngine.getPrefs(context).getBoolean(CreditIntelligenceEngine.KEY_MASTER_ON, false)) {
             return;
         }
@@ -19,27 +23,50 @@ public class SmsBroadcastReceiver extends BroadcastReceiver {
         Bundle bundle = intent.getExtras();
         if (bundle == null) return;
 
+        final PendingResult pendingResult = goAsync();
+
         try {
             Object[] pdus = (Object[]) bundle.get("pdus");
             String format = bundle.getString("format");
-            if (pdus == null || pdus.length == 0) return;
+            if (pdus == null || pdus.length == 0) {
+                pendingResult.finish();
+                return;
+            }
 
             StringBuilder fullBody = new StringBuilder();
             String sender = "Unknown";
+
             for (Object pdu : pdus) {
-                SmsMessage msg = SmsMessage.createFromPdu((byte[]) pdu, format);
+                SmsMessage msg;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    msg = SmsMessage.createFromPdu((byte[]) pdu, format);
+                } else {
+                    msg = SmsMessage.createFromPdu((byte[]) pdu);
+                }
+
                 if (msg != null) {
-                    if (msg.getOriginatingAddress() != null) {
-                        sender = msg.getOriginatingAddress();
+                    String addr = msg.getOriginatingAddress();
+                    if (addr != null && !addr.trim().isEmpty()) {
+                        sender = addr.trim();
                     }
-                    if (msg.getMessageBody() != null) {
-                        fullBody.append(msg.getMessageBody());
+                    String bodyPart = msg.getMessageBody();
+                    if (bodyPart != null) {
+                        fullBody.append(bodyPart);
                     }
                 }
             }
-            AlarmGuardService.processIncomingMessage(context, sender, fullBody.toString(), "SMS Broadcast");
+
+            String finalBody = fullBody.toString().replace("\u200B", "").trim();
+            if (!finalBody.isEmpty()) {
+                AlarmGuardService.processIncomingMessage(context, sender, finalBody, "SMS");
+            }
         } catch (Exception e) {
-            CreditIntelligenceEngine.setSystemError(context, "SMS Broadcast read issue: " + e.getMessage());
+            CreditIntelligenceEngine.setSystemError(context, "SMS Broadcast Error: " + e.getMessage());
+        } finally {
+            try {
+                pendingResult.finish();
+            } catch (Exception ignored) {
+            }
         }
     }
 }
