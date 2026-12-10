@@ -102,14 +102,14 @@ public class AlarmActivity extends AppCompatActivity {
     private void buildFullScreenAlarmUi(String amount, String sender, String body) {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(Color.parseColor("#7F1D1D"));
-        root.setPadding(44, 44, 44, 40);
+        root.setPadding(40, 32, 40, 32);
 
         TextView badge = new TextView(this);
         badge.setText("BANK CREDIT ALERT");
         badge.setTextColor(Color.parseColor("#FDE047"));
-        badge.setTextSize(18f);
+        badge.setTextSize(17f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         badge.setGravity(Gravity.CENTER);
         root.addView(badge);
@@ -117,38 +117,60 @@ public class AlarmActivity extends AppCompatActivity {
         TextView amountTv = new TextView(this);
         amountTv.setText("\u20B9 " + amount);
         amountTv.setTextColor(Color.WHITE);
-        amountTv.setTextSize(36f);
+        amountTv.setTextSize(30f);
         amountTv.setTypeface(Typeface.DEFAULT_BOLD);
         amountTv.setGravity(Gravity.CENTER);
-        amountTv.setPadding(0, 16, 0, 8);
+        amountTv.setPadding(0, 10, 0, 4);
         root.addView(amountTv);
 
         TextView senderTv = new TextView(this);
         senderTv.setText("From: " + sender);
         senderTv.setTextColor(Color.parseColor("#FECACA"));
-        senderTv.setTextSize(16f);
+        senderTv.setTextSize(15f);
         senderTv.setGravity(Gravity.CENTER);
-        senderTv.setPadding(0, 0, 0, 16);
+        senderTv.setPadding(0, 0, 0, 12);
         root.addView(senderTv);
 
-        ScrollView bodyScrollView = new ScrollView(this);
+        int maxScrollHeightPx = (int) (getResources().getDisplayMetrics().heightPixels * 0.30f);
+
+        ScrollView bodyScrollView = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int clampedHeightSpec = MeasureSpec.makeMeasureSpec(maxScrollHeightPx, MeasureSpec.AT_MOST);
+                super.onMeasure(widthMeasureSpec, clampedHeightSpec);
+            }
+        };
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        scrollParams.setMargins(0, 8, 0, 16);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scrollParams.setMargins(0, 4, 0, 14);
         bodyScrollView.setLayoutParams(scrollParams);
         bodyScrollView.setFillViewport(false);
 
         TextView bodyBox = new TextView(this);
         bodyBox.setText(body);
         bodyBox.setTextColor(Color.WHITE);
-        bodyBox.setTextSize(14f);
+        bodyBox.setTextSize(13.5f);
         bodyBox.setBackground(makeRoundedBox(Color.parseColor("#991B1B"), 20));
-        bodyBox.setPadding(24, 20, 24, 20);
+        bodyBox.setPadding(22, 16, 22, 16);
         bodyBox.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         bodyScrollView.addView(bodyBox);
         root.addView(bodyScrollView);
+
+        Button stopBtn = new Button(this);
+        stopBtn.setText("TAP TO CONFIRM & STOP ALARM");
+        stopBtn.setTextColor(Color.parseColor("#7F1D1D"));
+        stopBtn.setTextSize(16f);
+        stopBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        stopBtn.setBackground(makeRoundedBox(Color.WHITE, 20));
+        stopBtn.setPadding(24, 24, 24, 24);
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnParams.setMargins(0, 4, 0, 12);
+        stopBtn.setLayoutParams(btnParams);
+        stopBtn.setOnClickListener(v -> stopAlarmAndClose());
+        root.addView(stopBtn);
 
         int durMin = CreditIntelligenceEngine.getPrefs(this)
                 .getInt(CreditIntelligenceEngine.KEY_ALARM_DURATION_MIN, 0);
@@ -157,23 +179,10 @@ public class AlarmActivity extends AppCompatActivity {
                 ? "Ring Mode: Unlimited (Until Manually Stopped)"
                 : "Ring Mode: Auto-stops after " + durMin + " Minutes");
         durInfo.setTextColor(Color.parseColor("#FDE68A"));
-        durInfo.setTextSize(13f);
+        durInfo.setTextSize(12.5f);
         durInfo.setGravity(Gravity.CENTER);
-        durInfo.setPadding(0, 0, 0, 14);
+        durInfo.setPadding(0, 2, 0, 0);
         root.addView(durInfo);
-
-        Button stopBtn = new Button(this);
-        stopBtn.setText("TAP TO CONFIRM & STOP ALARM");
-        stopBtn.setTextColor(Color.parseColor("#7F1D1D"));
-        stopBtn.setTextSize(17f);
-        stopBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        stopBtn.setBackground(makeRoundedBox(Color.WHITE, 20));
-        stopBtn.setPadding(24, 28, 24, 28);
-        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stopBtn.setLayoutParams(btnParams);
-        stopBtn.setOnClickListener(v -> stopAlarmAndClose());
-        root.addView(stopBtn);
 
         setContentView(root);
     }
